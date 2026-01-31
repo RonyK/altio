@@ -122,6 +122,31 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 size_gb = meta["total_size_bytes"] / (1024**3)
                 print(f"Total size: {size_gb:.2f} GB")
 
+        # Validate storage section
+        if "storage" in manifest:
+            storage = manifest["storage"]
+            if not isinstance(storage, dict):
+                logging.error("'storage' must be a dictionary")
+                return 1
+
+            backends = storage.get("backends")
+            if not isinstance(backends, dict):
+                logging.error("'storage' section missing valid 'backends'")
+                return 1
+
+            default_name = storage.get("default")
+            if default_name and default_name not in backends:
+                logging.error(
+                    f"Default backend '{default_name}' not found in backends"
+                )
+                return 1
+
+            print(f"\nStorage backends: {len(backends)}")
+            for name, config in backends.items():
+                bt = config.get("backend_type", "unknown")
+                is_default = " (default)" if name == default_name else ""
+                print(f"  - {name}: {bt}{is_default}")
+
         print("\nValidation passed!")
         return 0
 

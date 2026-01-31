@@ -11,9 +11,12 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import requests
+
+if TYPE_CHECKING:
+    from altio.backends.base import StorageBackend
 
 logger = logging.getLogger(__name__)
 
@@ -24,25 +27,38 @@ class ManifestLoader:
     The manifest file contains file listings and URLs for accessing dataset
     files without requiring ListBucket permissions.
 
-    Manifest Structure:
+    Manifest Structure (v1.0):
         {
             "version": "1.0",
             "dataset_name": "pusht",
             "created_at": "2024-01-15T10:30:00Z",
             "expires_at": "2024-01-15T11:30:00Z",  # Optional
             "base_url": "https://...",  # Optional
-            "files": {
-                "meta/info.json": {
-                    "url": "https://...",
-                    "size": 2048,
-                    "type": "metadata"
-                },
-                ...
+            "files": { ... },
+            "metadata": { ... }
+        }
+
+    Manifest Structure (v1.1 - with storage backends):
+        {
+            "version": "1.1",
+            "dataset_name": "pusht",
+            "created_at": "2024-01-15T10:30:00Z",
+            "storage": {
+                "default": "cdn",
+                "backends": {
+                    "cdn": {
+                        "backend_type": "http",
+                        "base_url": "https://cdn.example.com/datasets/pusht"
+                    },
+                    "s3_direct": {
+                        "backend_type": "s3",
+                        "bucket": "my-datasets",
+                        "prefix": "datasets/pusht"
+                    }
+                }
             },
-            "metadata": {
-                "total_files": 150,
-                "total_size_bytes": 5368709120
-            }
+            "files": { ... },
+            "metadata": { ... }
         }
 
     Example:
@@ -52,6 +68,9 @@ class ManifestLoader:
         >>> loader.load()
         >>> url = loader.get_file_url("meta/info.json")
         >>> files = loader.list_files(pattern="data/chunk-*/*.parquet")
+        >>> # v1.1: create storage backend from manifest
+        >>> if loader.has_storage_config:
+        ...     backend = loader.create_storage_backend()
     """
 
     def __init__(
@@ -83,6 +102,7 @@ class ManifestLoader:
             self.manifest = manifest_dict
             self.files = manifest_dict.get("files", {})
             self._loaded = True
+            self._validate_storage_section()
 
     def load(self) -> dict[str, Any]:
         """Load manifest from configured source.
@@ -121,6 +141,7 @@ class ManifestLoader:
         with open(self.manifest_path) as f:
             self.manifest = json.load(f)
         self.files = self.manifest.get("files", {})
+        self._validate_storage_section()
 
     def _load_from_url(self) -> None:
         """Load manifest from URL."""
@@ -133,6 +154,7 @@ class ManifestLoader:
 
         self.manifest = response.json()
         self.files = self.manifest.get("files", {})
+        self._validate_storage_section()
 
     def get_file_url(self, path: str) -> str:
         """Get URL for a file path.
@@ -304,3 +326,147 @@ class ManifestLoader:
     def total_size_bytes(self) -> int:
         """Get total size in bytes (if available in metadata)."""
         return self.metadata.get("total_size_bytes", 0)
+
+    # --- Storage backend configuration (v1.1) ---
+
+    @property
+    def has_storage_config(self) -> bool:
+        """Check if manifest contains storage backend configurations."""
+        storage = self.manifest.get("storage", {})
+        return isinstance(storage, dict) and "backends" in storage
+
+    @property
+    def storage_config(self) -> dict[str, Any]:
+        """Get the raw storage configuration section.
+
+        Returns:
+            The 'storage' dict from the manifest, or empty dict if absent.
+        """
+        return self.manifest.get("storage", {})
+
+    @property
+    def default_storage_name(self) -> Optional[str]:
+        """Get the name of the default storage backend.
+
+        Returns:
+            The default backend name string, or None if no storage section.
+        """
+        return self.manifest.get("storage", {}).get("default")
+
+    def list_storage_backends(self) -> list[str]:
+        """List the names of all configured storage backends.
+
+        Returns:
+            Sorted list of backend names, or empty list if no storage section.
+        """
+        if not self._loaded:
+            self.load()
+        return sorted(self.manifest.get("storage", {}).get("backends", {}).keys())
+
+    def get_storage_backend_config(self, name: str) -> dict[str, Any]:
+        """Get the configuration dict for a named storage backend.
+
+        Args:
+            name: Backend name as defined in the manifest's storage.backends
+
+        Returns:
+            Configuration dictionary suitable for
+            StorageBackendFactory.create_from_dict()
+
+        Raises:
+            KeyError: If the named backend does not exist in the manifest
+        """
+        if not self._loaded:
+            self.load()
+        backends = self.manifest.get("storage", {}).get("backends", {})
+        if name not in backends:
+            available = list(backends.keys())
+            raise KeyError(
+                f"Storage backend '{name}' not found in manifest. "
+                f"Available: {available}"
+            )
+        return dict(backends[name])
+
+    def create_storage_backend(
+        self, name: Optional[str] = None
+    ) -> StorageBackend:
+        """Create a StorageBackend instance from the manifest's storage config.
+
+        Uses StorageBackendFactory to instantiate the backend. The backend
+        configuration in the manifest uses the same format as
+        StorageBackendFactory.create_from_dict().
+
+        Args:
+            name: Backend name. If None, uses the default backend.
+
+        Returns:
+            Configured StorageBackend instance
+
+        Raises:
+            ValueError: If no storage section in manifest or no default
+            KeyError: If the named backend does not exist
+        """
+        from altio.backends.factory import StorageBackendFactory
+
+        if not self._loaded:
+            self.load()
+
+        if not self.has_storage_config:
+            raise ValueError(
+                "Manifest does not contain storage backend configurations. "
+                "Add a 'storage' section to the manifest."
+            )
+
+        if name is None:
+            name = self.default_storage_name
+            if name is None:
+                raise ValueError(
+                    "No default storage backend specified in manifest. "
+                    "Provide a backend name or set 'storage.default'."
+                )
+
+        config_dict = self.get_storage_backend_config(name)
+
+        if "aws_access_key_id" in config_dict or "aws_secret_access_key" in config_dict:
+            logger.warning(
+                f"Storage backend '{name}' contains embedded AWS credentials. "
+                "Consider using environment variables or IAM roles instead."
+            )
+
+        return StorageBackendFactory.create_from_dict(config_dict)
+
+    def _validate_storage_section(self) -> None:
+        """Validate the storage section of the manifest, if present."""
+        storage = self.manifest.get("storage")
+        if storage is None:
+            return
+
+        if not isinstance(storage, dict):
+            raise ValueError("Manifest 'storage' must be a dictionary")
+
+        backends = storage.get("backends")
+        if backends is None:
+            raise ValueError(
+                "Manifest 'storage' must contain a 'backends' dictionary"
+            )
+
+        if not isinstance(backends, dict):
+            raise ValueError("'storage.backends' must be a dictionary")
+
+        for name, config in backends.items():
+            if not isinstance(config, dict):
+                raise ValueError(
+                    f"Backend config '{name}' must be a dictionary"
+                )
+            if "backend_type" not in config:
+                raise ValueError(
+                    f"Backend config '{name}' missing required "
+                    f"'backend_type' field"
+                )
+
+        default = storage.get("default")
+        if default is not None and default not in backends:
+            raise ValueError(
+                f"Default backend '{default}' not found in backends. "
+                f"Available: {list(backends.keys())}"
+            )

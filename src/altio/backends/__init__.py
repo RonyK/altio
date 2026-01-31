@@ -22,8 +22,17 @@ Example:
     >>> backend = S3Boto3Backend(bucket="my-bucket", prefix="datasets/pusht")
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from altio.backends.base import StorageBackend
 from altio.backends.factory import StorageBackendFactory, StorageConfig
+
+if TYPE_CHECKING:
+    from altio.backends.http_url import HttpUrlBackend
+    from altio.backends.local import LocalFileSystemBackend
+    from altio.backends.s3_boto3 import S3Boto3Backend
 
 __all__ = [
     "StorageBackend",

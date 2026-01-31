@@ -10,7 +10,7 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +24,8 @@ def generate_manifest_from_s3(
     region_name: str = "us-east-1",
     aws_access_key_id: Optional[str] = None,
     aws_secret_access_key: Optional[str] = None,
+    storage_configs: Optional[dict[str, dict]] = None,
+    default_storage: Optional[str] = None,
 ) -> dict:
     """Generate manifest from S3 dataset.
 
@@ -39,6 +41,9 @@ def generate_manifest_from_s3(
         region_name: AWS region
         aws_access_key_id: AWS credentials (None for environment/IAM)
         aws_secret_access_key: AWS credentials
+        storage_configs: Named storage backend configurations. When
+            provided, manifest version is set to "1.1".
+        default_storage: Name of the default storage backend.
 
     Returns:
         Generated manifest dictionary
@@ -116,7 +121,7 @@ def generate_manifest_from_s3(
 
     # Build manifest
     manifest = {
-        "version": "1.0",
+        "version": "1.1" if storage_configs else "1.0",
         "dataset_name": dataset_path.split("/")[-1],
         "created_at": datetime.utcnow().isoformat() + "Z",
         "base_url": base_url,
@@ -127,6 +132,9 @@ def generate_manifest_from_s3(
             "file_counts": file_counts,
         },
     }
+
+    if storage_configs:
+        _apply_storage_configs(manifest, storage_configs, default_storage)
 
     # Write to file if requested
     if output_file:
@@ -150,6 +158,8 @@ def generate_manifest_from_local(
     output_file: Optional[str | Path] = None,
     include_size: bool = True,
     base_url: Optional[str] = None,
+    storage_configs: Optional[dict[str, dict]] = None,
+    default_storage: Optional[str] = None,
 ) -> dict:
     """Generate manifest from local directory.
 
@@ -158,6 +168,9 @@ def generate_manifest_from_local(
         output_file: Output file path
         include_size: Include file sizes
         base_url: Base URL to use in manifest (for later S3 upload)
+        storage_configs: Named storage backend configurations. When
+            provided, manifest version is set to "1.1".
+        default_storage: Name of the default storage backend.
 
     Returns:
         Generated manifest dictionary
@@ -210,7 +223,7 @@ def generate_manifest_from_local(
 
     # Build manifest
     manifest = {
-        "version": "1.0",
+        "version": "1.1" if storage_configs else "1.0",
         "dataset_name": base_path.name,
         "created_at": datetime.utcnow().isoformat() + "Z",
         "files": files,
@@ -223,6 +236,9 @@ def generate_manifest_from_local(
 
     if base_url:
         manifest["base_url"] = base_url
+
+    if storage_configs:
+        _apply_storage_configs(manifest, storage_configs, default_storage)
 
     # Write to file if requested
     if output_file:
@@ -249,6 +265,8 @@ def generate_presigned_manifest(
     region_name: str = "us-east-1",
     aws_access_key_id: Optional[str] = None,
     aws_secret_access_key: Optional[str] = None,
+    storage_configs: Optional[dict[str, dict]] = None,
+    default_storage: Optional[str] = None,
 ) -> dict:
     """Generate manifest with presigned URLs.
 
@@ -260,6 +278,9 @@ def generate_presigned_manifest(
         region_name: AWS region
         aws_access_key_id: AWS credentials
         aws_secret_access_key: AWS credentials
+        storage_configs: Named storage backend configurations. When
+            provided, manifest version is set to "1.1".
+        default_storage: Name of the default storage backend.
 
     Returns:
         Manifest with presigned URLs
@@ -323,7 +344,7 @@ def generate_presigned_manifest(
     expires_at = datetime.utcnow() + timedelta(seconds=expiration)
 
     manifest = {
-        "version": "1.0",
+        "version": "1.1" if storage_configs else "1.0",
         "dataset_name": dataset_path.split("/")[-1],
         "created_at": datetime.utcnow().isoformat() + "Z",
         "expires_at": expires_at.isoformat() + "Z",
@@ -332,6 +353,9 @@ def generate_presigned_manifest(
             "total_files": len(files),
         },
     }
+
+    if storage_configs:
+        _apply_storage_configs(manifest, storage_configs, default_storage)
 
     if output_file:
         output_path = Path(output_file)
@@ -344,6 +368,29 @@ def generate_presigned_manifest(
 
     logger.info(f"Generated {len(files)} presigned URLs (valid until {expires_at})")
     return manifest
+
+
+def _apply_storage_configs(
+    manifest: dict,
+    storage_configs: dict[str, dict],
+    default_storage: Optional[str] = None,
+) -> None:
+    """Apply storage backend configurations to a manifest dict.
+
+    Args:
+        manifest: Manifest dictionary to modify in-place
+        storage_configs: Named backend configurations
+        default_storage: Default backend name. If None and there is
+            exactly one backend, it is auto-selected as default.
+    """
+    if default_storage is None and len(storage_configs) == 1:
+        default_storage = next(iter(storage_configs))
+
+    storage: dict[str, Any] = {"backends": storage_configs}
+    if default_storage is not None:
+        storage["default"] = default_storage
+
+    manifest["storage"] = storage
 
 
 def _classify_file(rel_path: str) -> str:
